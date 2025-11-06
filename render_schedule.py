@@ -10,15 +10,28 @@ def die(msg):
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(2)
 
+def warn(msg):
+    print(f"WARNING: {msg}", file=sys.stderr)
+
+def load_json(path, name):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        die(f"Failed to load {name} JSON from '{path}': {e}")
+
 def parse_iso8601_utc(s):
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    dt = datetime.fromisoformat(s)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt
+    except Exception as e:
+        die(f"Failed to parse ISO8601 UTC datetime '{s}': {e}")
 
 def fmt_iso8601_z(dt):
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -46,9 +59,9 @@ class Entry:
 ## base schedule
 def generate_base_schedule(users, handover_start, interval_days, until):
     if not users:
-        return []
+        return die("No users in schedule")
     if interval_days <= 0:
-        raise ValueError("handover_interval_days must be positive")
+        die("Handover interval days must be positive")
     out = []
     step = timedelta(days=interval_days)
     i, cur = 0, handover_start
@@ -123,14 +136,19 @@ def merge_adjacent(entries):
 
 
 def apply_overrides(entries, overrides):
+    if not isinstance(overrides, list):
+        die("Overrides must contain a valid JSON array")
     for ov in overrides:
         for k in ("user", "start_at", "end_at"):
             if k not in ov:
                 die(f"Override is missing required key: {k}")
         o_user = ov["user"]
+        if not isinstance(o_user, str) or not o_user.strip():
+            die("Override 'user' must be a non-empty string")
         o_start = parse_iso8601_utc(ov["start_at"])
         o_end = parse_iso8601_utc(ov["end_at"])
         if o_start >= o_end:
+            warn(f"Ignoring invalid override with start_at >= end_at: user={o_user}, start_at={ov['start_at']}, end_at={ov['end_at']}")
             continue #ignore invalid override
         entries = apply_single_override(entries, o_user, o_start, o_end)
         entries = merge_adjacent(entries)
@@ -146,17 +164,18 @@ def main():
     ap.add_argument("--overrides", required=True, help="Path to the overrides JSON file")
     ap.add_argument("--from", dest="from_", required=True, help="window start (ISO8601 UTC)")
     ap.add_argument("--until", required=True, help="window end (ISO8601 UTC)")
+    ap.add_argument("--compact", action="store_true", help="Output compact JSON")
     args = ap.parse_args()
 
-    try:
-        sched = json.load(open(args.schedule, "r", encoding="utf-8"))
-    except Exception as e:
-        die(f"Failed to load schedule file: {e}")
+    #load and validate schedule
+    sched = load_json(args.schedule, "schedule")
     for k in ("users", "handover_start_at", "handover_interval_days"):
         if k not in sched:
-            die(f"Schedule file is missing required key: {k}")
+            die(f"Schedule is missing required key: {k}")
 
     users = sched["users"]
+    if not isinstance(users, list) or not users:
+        die("Schedule 'users' must be a non-empty array ")
     start = parse_iso8601_utc(sched["handover_start_at"])
     interval = int(sched["handover_interval_days"])
     
@@ -167,10 +186,7 @@ def main():
         die("Window start must be before window end")
 
     #load overrides
-    try:
-        overrides = json.load(open(args.overrides, "r", encoding="utf-8"))
-    except Exception as e:
-        die(f"Failed to load overrides file: {e}")
+    overrides = load_json(args.overrides, "overrides")
 
     #build then check overrides then clip and finally merge
     base = generate_base_schedule(users, start, interval, win_until)
@@ -178,11 +194,15 @@ def main():
     final = clip_to_window(with_overrides, win_from, win_until)
     final = merge_adjacent(final)
 
-    print(json.dumps([
+    payload = [
         {"user": e.user,
          "start_at": fmt_iso8601_z(e.start),
          "end_at": fmt_iso8601_z(e.end)} for e in final
-         ], indent=2))
+    ]
+    if args.compact:
+        print(json.dumps(payload, separators=(",", ":")))
+    else:
+        print(json.dumps(payload, indent=2))
     return 0
 
 if __name__ == "__main__":
