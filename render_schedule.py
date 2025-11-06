@@ -2,7 +2,7 @@
 import argparse, json, sys
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from typing import List
+
 
 
 ## Helper functions
@@ -71,6 +71,73 @@ def clip_to_window(entries, win_start, win_end):
             clipped.append(ce)
     return clipped
 
+#overrides
+def overlaps(a0, a1, b0, b1):
+    return a0 < b1 and b0 < a1
+
+def apply_single_override(entries, o_user, o_start, o_end):
+    out = []
+    for e in entries:
+        if not overlaps(e.start, e.end, o_start, o_end):
+            out.append(e)
+            continue
+        pre_s, pre_e = e.start, max(e.start, o_start)
+        if pre_s < pre_e:
+            out.append(Entry(
+                user=e.user,
+                start=pre_s,
+                end=pre_e,
+            ))
+        mid_s, mid_e = max(e.start, o_start), min(e.end, o_end)
+        if mid_s < mid_e:
+            out.append(Entry(
+                user=o_user,
+                start=mid_s,
+                end=mid_e,
+            ))
+        post_s, post_e = min(e.end, o_end), e.end
+        if post_s < post_e:
+            out.append(Entry(
+                user=e.user,
+                start=post_s,
+                end=post_e,
+            ))
+    return out
+
+def merge_adjacent(entries):
+    if not entries:
+        return []
+    entries.sort(key = lambda x: (x.start, x.end))
+    merged = [entries[0]]
+    for e in entries[1:]:
+        last = merged[-1]
+        if last.user == e.user and last.end == e.start:
+            merged[-1] = Entry(
+                user=last.user,
+                start=last.start,
+                end=e.end,
+            )
+        else:
+            merged.append(e)
+    return merged
+
+
+def apply_overrides(entries, overrides):
+    for ov in overrides:
+        for k in ("user", "start_at", "end_at"):
+            if k not in ov:
+                die(f"Override is missing required key: {k}")
+        o_user = ov["user"]
+        o_start = parse_iso8601_utc(ov["start_at"])
+        o_end = parse_iso8601_utc(ov["end_at"])
+        if o_start >= o_end:
+            continue #ignore invalid override
+        entries = apply_single_override(entries, o_user, o_start, o_end)
+        entries = merge_adjacent(entries)
+    return entries
+
+
+
 
 #### MAIN ####
 def main():
@@ -99,9 +166,17 @@ def main():
     if win_from >= win_until:
         die("Window start must be before window end")
 
-    #build then clip
+    #load overrides
+    try:
+        overrides = json.load(open(args.overrides, "r", encoding="utf-8"))
+    except Exception as e:
+        die(f"Failed to load overrides file: {e}")
+
+    #build then check overrides then clip and finally merge
     base = generate_base_schedule(users, start, interval, win_until)
-    final = clip_to_window(base, win_from, win_until)
+    with_overrides = apply_overrides(base, overrides)
+    final = clip_to_window(with_overrides, win_from, win_until)
+    final = merge_adjacent(final)
 
     print(json.dumps([
         {"user": e.user,
